@@ -50,7 +50,7 @@ Three nouns thread through the code, the notebook, and the Delta tables:
 ## Status
 
 - ✅ Notebook-driven DAX load tests against any Fabric/PBI semantic model via XMLA.
-- ✅ Delta tables (`LoadTests`, `LoadTestRuns`, `Queries`, `QueryVisuals`, `QueryExecutions`, `TraceEvents`) written from the notebook for Power BI Direct Lake reporting — see [`docs/data-dictionary.md`](docs/data-dictionary.md) for every column. The last two are keyed by `(Source, SourceId)` so a future Trace Capture workflow lands rows in the same physical tables (`Source="LoadTestRun"` for these rows, `Source="TraceCapture"` for capture-originated rows). `QueryVisuals` is populated from the Performance Analyzer JSON (Visual Container Lifecycle → Execute DAX Query pairing) so dashboards can break down query duration/CPU by visual title and type.
+- ✅ Delta tables (`LoadTests`, `LoadTestRuns`, `Queries`, `QueryVisuals`, `QueryExecutions`, `TraceEvents`) written from the notebook for Power BI Direct Lake reporting — see [`docs/data-dictionary.md`](docs/data-dictionary.md) for every column. The last two are keyed by `(Source, SourceId)` so a future Trace Capture workflow lands rows in the same physical tables (`Source="LoadTestRun"` for these rows, `Source="TraceCapture"` for capture-originated rows). `QueryVisuals` is populated from the Performance Analyzer JSON (each Execute DAX Query is linked to its visual through the export's `parentId` chain) so dashboards can break down query duration/CPU by visual title and type.
 - ✅ **Coordinated AS-trace capture** — engine `CpuMs` + `DurationMs` back-filled onto every execution row via per-query `ActivityID` correlation.
 - ✅ Schema-enabled lakehouse support (auto-detected) + multi-workspace BYO-lakehouse.
 - 🚧 Monitor mode against an external model + load-test-from-trace extractor — planned, not yet implemented.
@@ -195,16 +195,25 @@ Per-Run Scenarios travel with the notebook in Resources, so every Load Test is r
 
 The notebook accepts any of these shapes for `queries.json`:
 
-- **[Performance Analyzer](https://learn.microsoft.com/en-us/power-bi/create-reports/performance-analyzer) export** (canonical) — available in both the Fabric portal and Power BI Desktop:
+- **[Performance Analyzer](https://learn.microsoft.com/en-us/power-bi/create-reports/performance-analyzer) export** (canonical) — available in both the Fabric portal and Power BI Desktop. Abbreviated, an export looks like this:
 
   ```json
   { "version": "1.1.0",
     "events": [
-      { "name": "Query End", "query": "EVALUATE TOPN(100, Sales)" },
-      { "name": "Query End", "query": "EVALUATE INFO.MEASURES()" }
+      { "id": "v1", "name": "Visual Container Lifecycle", "start": "…",
+        "metrics": { "visualId": "9eb7…", "visualTitle": "Engine CPU (s) by QueryHash", "visualType": "barChart" } },
+      { "id": "q1", "parentId": "v1", "name": "Query", "start": "…" },
+      { "id": "s1", "parentId": "q1", "name": "Execute Semantic Query", "component": "DSE", "start": "…" },
+      { "id": "d1", "parentId": "s1", "name": "Execute DAX Query", "component": "DSE", "start": "…",
+        "metrics": { "QueryText": "DEFINE … EVALUATE …", "RowCount": 7 } },
+      { "id": "e1", "parentId": "d1", "name": "Execute Query", "component": "AS", "start": "…" },
+      { "id": "x1", "parentId": "e1", "name": "Execute Direct Query", "component": "AS", "start": "…",
+        "metrics": { "QueryText": "SELECT …" } }
     ]
   }
   ```
+
+  Only the DAX of *Execute DAX Query* events is replayed; each query is tied to its visual through the `parentId` chain. *Execute Direct Query* events — present when Power BI Desktop hosts a DirectQuery model — hold the SQL sent to the source and are skipped, because the model generates that SQL again.
 
   Open the report → *View → Performance Analyzer → Start recording → interact with report → Export*. Drop the file straight onto Resources.
 
@@ -375,6 +384,16 @@ python scripts/build_notebooks.py
 ```
 
 Always commit the regenerated `notebooks/*.ipynb` so non-builders can deploy from a fresh clone.
+
+### Running tests
+
+```pwsh
+dotnet test tests/FabricDaxLoadTest.Tests        # LoadGen + QueryRunner (xUnit)
+pip install pytest pandas requests
+pytest                                           # fdlt_runtime; live tests skip themselves
+```
+
+CI runs both on every pull request. The live DirectQuery test runs LoadGen against a real model when you set a few environment variables — see [`tests/README.md`](tests/README.md).
 
 ### Cutting a release
 

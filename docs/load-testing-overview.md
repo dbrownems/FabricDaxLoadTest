@@ -50,11 +50,17 @@ parallel across many simulated users.
 
 > **Watch out for Power BI's visual cache.** If you click *Refresh* on the
 > page Power BI may serve some visuals from the client cache and they will
-> *not* fire DAX queries. The notebook will warn you when it sees Visual
-> Container Lifecycle events without a paired Execute DAX Query — to avoid
-> this, restart Desktop / Ctrl+F5 in the service before recording, then
+> *not* fire DAX queries. The notebook warns you when the export shows a
+> visual that ran a query but has no DAX — to avoid this, restart Desktop /
+> Ctrl+F5 in the service before recording, then
 > refresh **individual visuals** (right-click → Refresh visual) rather than
 > the whole page.
+
+> **DirectQuery models.** Recorded in Power BI Desktop, the export of a
+> DirectQuery report also contains the SQL each DAX query sent to the source
+> (*Execute Direct Query* events). Only the DAX is replayed — the model
+> generates the source queries again — and the trace captures what the
+> source did (see [tracing.md § DirectQuery models](tracing.md#directquery-models)).
 
 ### 2. Run
 

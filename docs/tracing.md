@@ -15,6 +15,7 @@ notebook or `--no-trace` on the CLI.
 
 - [Captured events](#captured-events)
 - [Correlation](#correlation)
+- [DirectQuery models](#directquery-models)
 - [Lifecycle](#lifecycle)
 - [Power BI Service constraints](#power-bi-service-constraints)
 - [Known limitations](#known-limitations)
@@ -27,8 +28,8 @@ The event and column list lives in the embedded resource
 
 | ID | Event | Used for |
 |---|---|---|
-| 136 | `ExecutionMetrics` | One per query. Its JSON `TextData` supplies `EngineDurationMs`, `EngineCpuMs`, `SECpuMs`, `FECpuMs`, `ExecutionDelayMs`, `CapacityThrottlingMs` and `PeakMemoryKB`; the notebook's CPU chart also reads it. |
-| 99 | `DirectQueryEnd` | One per DirectQuery push-down. Aggregated into `DirectQueryCount`, `DirectQueryDurationMs` and `DirectQueryCpuMs`. Only DirectQuery and composite models — or Direct Lake queries that fall back to DirectQuery — emit it. |
+| 136 | `ExecutionMetrics` | One per query. Its JSON `TextData` supplies `EngineDurationMs`, `EngineCpuMs`, `SECpuMs`, `FECpuMs`, `ExecutionDelayMs`, `CapacityThrottlingMs` and `PeakMemoryKB`; the notebook's CPU chart also reads it. For DirectQuery queries the JSON also has `directQuery*` timings (see [DirectQuery models](#directquery-models)). |
+| 99 | `DirectQueryEnd` | One per source query. Aggregated into `DirectQueryCount`, `DirectQueryDurationMs` and `DirectQueryCpuMs`. Only DirectQuery and composite models — or Direct Lake queries that fall back to DirectQuery — emit it. |
 | 98 | `DirectQueryBegin` | Stored in `TraceEvents` only. |
 | 15, 16 | `CommandBegin`, `CommandEnd` | Stored in `TraceEvents` only. |
 | 17 | `Error` | Stored in `TraceEvents` only. |
@@ -59,12 +60,41 @@ deterministic **ActivityID**:
   takes the last 8 hex characters of that GUID, decodes `QuerySeq`, and
   joins on `(RunId, QuerySeq)`. `analyze.py` uses the same rows for the
   CPU chart.
-- `DirectQueryEnd` rows don't carry the ActivityID, so they're grouped
-  by `RequestId` and attached through the `ExecutionMetrics` row that has
-  the same `RequestId`.
+- `DirectQueryEnd` rows are grouped by `RequestId` and attached through
+  the `ExecutionMetrics` row that has the same `RequestId`. (The service
+  also fills `ActivityId` on DirectQuery rows, although the trace
+  definition doesn't request it for those events; it isn't relied on.)
 
 `SessionID` (ColumnID 39) isn't populated on `ExecutionMetrics`, which
 is why `QueryExecutions.LogicalSessionId` is synthesized instead.
+
+## DirectQuery models
+
+A DAX query against DirectQuery tables makes the engine send one or more
+queries to the source; each produces a `DirectQueryBegin`/`DirectQueryEnd`
+pair whose `TextData` is the source query (SQL for SQL sources). What to
+expect, from runs against an all-DirectQuery model over a lakehouse SQL
+endpoint:
+
+- **`ExecutionMetrics` is longer.** It adds fields such as
+  `directQueryTotalTimeMs`, `directQueryConnectionTimeMs`,
+  `externalQueryExecutionTimeMs`, `directQueryRequestCount`,
+  `directQueryTotalRows` and `mEngineCpuTimeMs` — about 700 characters in
+  total. All of it is kept in `QueryExecutions.ExecutionMetricsJson`.
+- **The first queries are slow.** On a cold model they include opening
+  source connections (`directQueryConnectionTimeMs`, about 10 seconds in
+  our tests) and the engine's metadata queries — for example
+  `SELECT … SERVERPROPERTY('EngineEdition')` — which are counted in that
+  query's `DirectQueryCount`. Judge performance on the steady state.
+- **No VertiPaq CPU.** `SECpuMs` is NULL. `EngineCpuMs` (`totalCpuTimeMs`)
+  includes the mashup engine's CPU (`mEngineCpuTimeMs`), so it can be much
+  larger than `FECpuMs`.
+
+To replay what a DirectQuery report does, record it with Performance
+Analyzer as usual. When Power BI Desktop hosts the model, the export also
+contains `Execute Direct Query` events with the source SQL; LoadGen
+ignores them and replays only the DAX, because the model generates the
+source queries again.
 
 ## Lifecycle
 
@@ -139,12 +169,11 @@ way against the Power BI Service and Fabric XMLA endpoints.
 
 These are documented here until they're fixed:
 
-- **`TextData` is truncated to 500 characters** in the trace CSV. Import
-  models' `ExecutionMetrics` JSON is well under that (332 characters at
-  most in our tests), but a longer payload — for example a DirectQuery
-  source query in `DirectQueryEnd`, or a richer `ExecutionMetrics`
-  document — is cut off. A truncated `ExecutionMetrics` document can't be
-  parsed, and that query's engine columns stay NULL.
+- **The last queries of a run can miss engine metrics.** Their
+  `ExecutionMetrics` events can arrive after the 5-second drain (in our
+  tests, the queries of the last 1–2 seconds). Their engine columns stay
+  NULL, and so do their `DirectQuery*` columns, which are matched through
+  `ExecutionMetrics`.
 - **Dropped events aren't counted.** When the writer falls 10,000 events
   behind, new events are discarded (the channel is in `DropWrite` mode),
   but `TryWrite` still reports success, so `EventsDroppedByBackpressure`
@@ -164,5 +193,6 @@ These are documented here until they're fixed:
 | `Lists of BinaryXml value tokens not supported.` | A requested column returns list-shaped BinaryXml. Remove its `<ColumnID>` from `FilteredTrace.xmla` (ColumnIDs 44 and 45 are the known offenders). |
 | `The result set returned by the server is not a rowset.` | Open + Create ran on a background (`Task.Run`) thread. Keep them on the calling thread (see [Power BI Service constraints](#power-bi-service-constraints)). |
 | `Trace subscription failed mid-run; load test aborted.` | The reader failed during the run. The preceding `[TraceSubscriber FATAL]` line on stderr has the server's message. |
-| Engine columns are NULL for some queries | Their `ExecutionMetrics` events arrived after the drain, were dropped, or had truncated `TextData` (see [Known limitations](#known-limitations)). |
+| Engine columns are NULL for some queries | Their `ExecutionMetrics` events arrived after the drain or were dropped (see [Known limitations](#known-limitations)). |
 | `DirectQuery*` columns are NULL | Expected for import and Direct Lake models that don't fall back to DirectQuery. |
+| The first queries of a DirectQuery run are very slow | Source connections are being opened; see [DirectQuery models](#directquery-models). |

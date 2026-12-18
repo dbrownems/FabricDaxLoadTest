@@ -17,6 +17,10 @@
   </ItemGroup>
 
   <ItemGroup>
+    <InternalsVisibleTo Include="FabricDaxLoadTest.Tests" />
+  </ItemGroup>
+
+  <ItemGroup>
     <!-- Server-side trace definition. Loaded as embedded resource by
          FabricDaxLoadTest.Tracing.TraceSubscriber, which substitutes
          a per-run trace ID/Name (FDLT-<random id>) before issuing

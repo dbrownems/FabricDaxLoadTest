@@ -55,3 +55,10 @@ select = [
 
 [tool.ruff.lint.mccabe]
 max-complexity = 15
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+markers = [
+    "live: runs against a real Fabric workspace; skipped unless FDLT_LIVE_* variables are set (see tests/README.md)",
+]

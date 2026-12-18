@@ -175,10 +175,12 @@ def run_load_test(  # noqa: C901
     env = {**os.environ, "PBI_TOKEN": cfg.token}
 
     started_at = datetime.now(timezone.utc)
+    # LoadGen writes UTF-8; decode it explicitly so a non-UTF-8 locale
+    # (Windows dev machines) can't kill the stderr drain thread.
     proc = subprocess.Popen(
         cmd, env=env,
         stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        text=True, bufsize=1,
+        text=True, encoding="utf-8", errors="replace", bufsize=1,
     )
     stderr_buf: "deque[str]" = deque(maxlen=1000)
 
@@ -299,7 +301,8 @@ def probe_user(
             # Token via env, NOT argv (see run_load_test).
             proc = subprocess.run(
                 cmd, env={**os.environ, "PBI_TOKEN": token},
-                capture_output=True, text=True, timeout=timeout_sec)
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
+                timeout=timeout_sec)
         except subprocess.TimeoutExpired:
             raise RuntimeError(
                 f"LoadGen probe did not finish within {timeout_sec:.0f}s") from None

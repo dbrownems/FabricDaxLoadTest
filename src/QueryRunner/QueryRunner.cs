@@ -325,18 +325,7 @@ namespace FabricDaxLoadTest
                             using var sw = new StreamWriter(fs, new UTF8Encoding(false), bufferSize: bufBytes);
                             await foreach (var ev in traceCapture.Events.ReadAllAsync().ConfigureAwait(false))
                             {
-                                sw.Write(runIdLocal); sw.Write(',');
-                                sw.Write(ev.UtcTimestamp.ToString("yyyy-MM-ddTHH:mm:ss.fffZ")); sw.Write(',');
-                                sw.Write(SanitizeCsvField(ev.EventClass)); sw.Write(',');
-                                sw.Write(ev.DurationMs); sw.Write(',');
-                                sw.Write(ev.CpuMs); sw.Write(',');
-                                sw.Write(SanitizeCsvField(ev.ApplicationName)); sw.Write(',');
-                                sw.Write(SanitizeCsvField(ev.UserName)); sw.Write(',');
-                                sw.Write(SanitizeCsvField(ev.SessionId)); sw.Write(',');
-                                sw.Write(SanitizeCsvField(ev.RequestId)); sw.Write(',');
-                                sw.Write(SanitizeCsvField(ev.ActivityID)); sw.Write(',');
-                                sw.Write(SanitizeCsvField(ev.DatabaseName)); sw.Write(',');
-                                sw.Write(SanitizeCsvField(ev.TextData)); sw.Write('\n');
+                                sw.Write(FormatTraceCsvRow(runIdLocal, ev));
                                 Interlocked.Increment(ref traceRowsWritten);
                             }
                         }
@@ -834,11 +823,32 @@ namespace FabricDaxLoadTest
             }
         }
 
-        private static string SanitizeCsvField(string? value)
+        // One trace CSV row (columns match the header written in
+        // RunLoadTestCore). TextData is written in full: ExecutionMetrics
+        // JSON must stay parseable, and DirectQuery source SQL is often
+        // longer than the cap applied to the other fields.
+        internal static string FormatTraceCsvRow(string runId, AsTraceEvent ev)
+        {
+            var sb = new StringBuilder(256 + (ev.TextData?.Length ?? 0));
+            sb.Append(runId).Append(',');
+            sb.Append(ev.UtcTimestamp.ToString("yyyy-MM-ddTHH:mm:ss.fffZ")).Append(',');
+            sb.Append(SanitizeCsvField(ev.EventClass)).Append(',');
+            sb.Append(ev.DurationMs).Append(',');
+            sb.Append(ev.CpuMs).Append(',');
+            sb.Append(SanitizeCsvField(ev.ApplicationName)).Append(',');
+            sb.Append(SanitizeCsvField(ev.UserName)).Append(',');
+            sb.Append(SanitizeCsvField(ev.SessionId)).Append(',');
+            sb.Append(SanitizeCsvField(ev.RequestId)).Append(',');
+            sb.Append(SanitizeCsvField(ev.ActivityID)).Append(',');
+            sb.Append(SanitizeCsvField(ev.DatabaseName)).Append(',');
+            sb.Append(SanitizeCsvField(ev.TextData, maxLength: int.MaxValue)).Append('\n');
+            return sb.ToString();
+        }
+
+        private static string SanitizeCsvField(string? value, int maxLength = 500)
         {
             if (string.IsNullOrEmpty(value)) return "";
-            // Truncate long messages
-            if (value.Length > 500) value = value[..500];
+            if (value.Length > maxLength) value = value[..maxLength];
             // Replace problematic characters
             value = value.Replace("\r", " ").Replace("\n", " ");
             // Quote if contains comma, quote, or whitespace
