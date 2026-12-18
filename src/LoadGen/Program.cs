@@ -567,15 +567,16 @@ partial class Program
     // Parse a queries file into a flat list of DAX strings. Accepted shapes
     // (kept in sync with normalize_queries_with_visuals in
     // src/fdlt_runtime/queries.py — the notebook's Python path):
-    //   * Power BI Desktop *Performance Analyzer* export
+    //   * Power BI *Performance Analyzer* export
     //     ({"version": ..., "events": [...]}). DAX text is pulled from
-    //     metrics.QueryText on "Execute DAX Query" events. Visual metadata
-    //     is not retained here (the CLI only needs the DAX); it's used only
-    //     to warn about visuals that served from cache.
+    //     metrics.QueryText on "Execute DAX Query" events; the DirectQuery
+    //     source SQL in "Execute Direct Query" events is skipped. Visual
+    //     metadata is not retained here (the CLI only needs the DAX); it's
+    //     used only to warn about visuals that served from cache.
     //   * Object array: [{"query": "..."}, ...] or [{"Query": "..."}, ...]
     //   * String array: ["EVALUATE ...", ...]
     // Tolerates a leading UTF-8 BOM (Power BI Desktop writes one).
-    static string[] ParseQueries(string json)
+    internal static string[] ParseQueries(string json)
     {
         using var doc = JsonDocument.Parse(json.TrimStart('\uFEFF'));
         var root = doc.RootElement;
@@ -603,79 +604,53 @@ partial class Program
         }).ToArray();
     }
 
-    // Extract DAX from a Performance Analyzer events[] array. Mirrors the
-    // event walk in normalize_queries_with_visuals (queries.py): each
-    // "Execute DAX Query" contributes metrics.QueryText; a "Visual Container
-    // Lifecycle" with no following query indicates the visual served from
-    // cache, which we surface as a stderr warning so a misleading "no DAX"
-    // failure isn't cryptic.
-    static string[] ParsePerformanceAnalyzer(JsonElement events)
+    // Extract DAX from a Performance Analyzer events[] array, with the same
+    // rules as normalize_queries_with_visuals (queries.py):
+    //   * DAX comes only from "Execute DAX Query" events' metrics.QueryText.
+    //     "Execute Direct Query" and the other AS events of a DirectQuery
+    //     model carry the SQL sent to the source, which the model generates
+    //     again when the DAX runs, so they're skipped.
+    //   * Each event's visual is its nearest "Visual Container Lifecycle"
+    //     ancestor via parentId (events from several visuals can interleave,
+    //     so file order can't pair them). A visual whose "Query" ran but has
+    //     no DAX in the export was served from cache; that's surfaced as a
+    //     stderr warning so a misleading "no DAX" failure isn't cryptic.
+    //   * A top-level "query" is accepted for hand-written event lists.
+    internal static string[] ParsePerformanceAnalyzer(JsonElement events)
     {
+        var all = events.EnumerateArray().Where(e => e.ValueKind == JsonValueKind.Object).ToList();
+        var byId = new Dictionary<string, JsonElement>();
+        foreach (var ev in all)
+            if (FirstString(ev, "id") is { } id) byId.TryAdd(id, ev);
+
         var queries = new List<string>();
-        int queryNamedEvents = 0;
-        int eventCount = 0;
-        bool pendingVisual = false;
-        string pendingTitle = "", pendingType = "";
-        var cachedVisuals = new List<string>();
-
-        foreach (var ev in events.EnumerateArray())
+        int daxEvents = 0;
+        var queried = new List<(string Key, string Label)>();   // visuals whose Query ran, file order
+        var queriedKeys = new HashSet<string>();
+        var withDax = new HashSet<string>();
+        foreach (var ev in all)
         {
-            eventCount++;
-            if (ev.ValueKind != JsonValueKind.Object) continue;
+            string? name = FirstString(ev, "name");
+            (string Key, string Label)? visual = FindVisual(ev, byId) is { } v ? VisualKeyLabel(v) : null;
+            if (visual is { } queriedVisual && name == "Query" && queriedKeys.Add(queriedVisual.Key))
+                queried.Add(queriedVisual);
+            if (name == "Execute DAX Query")
+                daxEvents++;
 
-            string? name = (ev.TryGetProperty("name", out var n) && n.ValueKind == JsonValueKind.String)
-                ? n.GetString() : null;
-
-            if (name == "Visual Container Lifecycle")
-            {
-                // A prior lifecycle never paired with a query => cache hit.
-                if (pendingVisual)
-                    cachedVisuals.Add($"{(pendingTitle.Length > 0 ? pendingTitle : "(untitled)")} " +
-                                      $"[{(pendingType.Length > 0 ? pendingType : "?")}]");
-                pendingVisual = false; pendingTitle = ""; pendingType = "";
-
-                if (ev.TryGetProperty("metrics", out var lm) && lm.ValueKind == JsonValueKind.Object)
-                {
-                    var vid = FirstString(lm, "visualId", "VisualId");
-                    if (!string.IsNullOrEmpty(vid))
-                    {
-                        pendingVisual = true;
-                        pendingTitle = FirstString(lm, "visualTitle", "VisualTitle") ?? "";
-                        pendingType  = FirstString(lm, "visualType", "VisualType") ?? "";
-                    }
-                }
-                continue;
-            }
-
-            if (name == "Execute DAX Query" || name == "Query")
-                queryNamedEvents++;
-
-            string? q = null;
-            if (ev.TryGetProperty("metrics", out var m) && m.ValueKind == JsonValueKind.Object)
-                q = FirstString(m, "QueryText", "queryText");
-            if (string.IsNullOrEmpty(q))
-                q = FirstString(ev, "query", "QueryText", "queryText");
-            if (string.IsNullOrEmpty(q)
-                && ev.TryGetProperty("Query", out var qd) && qd.ValueKind == JsonValueKind.Object)
-                q = FirstString(qd, "Query");
-
-            if (!string.IsNullOrWhiteSpace(q))
-            {
-                queries.Add(q!);
-                pendingVisual = false; pendingTitle = ""; pendingType = "";
-            }
+            string? q = PerformanceAnalyzerQueryText(ev, name);
+            if (string.IsNullOrWhiteSpace(q)) continue;
+            queries.Add(q);
+            if (visual is { } daxVisual) withDax.Add(daxVisual.Key);
         }
-        if (pendingVisual)
-            cachedVisuals.Add($"{(pendingTitle.Length > 0 ? pendingTitle : "(untitled)")} " +
-                              $"[{(pendingType.Length > 0 ? pendingType : "?")}]");
 
+        var cachedVisuals = queried.Where(x => !withDax.Contains(x.Key)).Select(x => x.Label).ToList();
         if (cachedVisuals.Count > 0)
         {
             var shown = string.Join(", ", cachedVisuals.Take(5));
             var extra = cachedVisuals.Count <= 5 ? "" : $" (+{cachedVisuals.Count - 5} more)";
             Console.Error.WriteLine(
-                $"\u26a0  {cachedVisuals.Count} Visual Container Lifecycle event(s) had no " +
-                $"following 'Execute DAX Query' — those visuals likely served from cache: {shown}{extra}.\n" +
+                $"\u26a0  {cachedVisuals.Count} visual(s) ran a query but the export has no DAX " +
+                $"for them — they were likely served from cache: {shown}{extra}.\n" +
                 "   To capture DAX for every visual, in Power BI Desktop restart Desktop (or clear " +
                 "permissions) to drop the visual cache, then View > Performance Analyzer > Start " +
                 "recording > 'Refresh visuals' (not page refresh) > Export. In the Fabric/Service " +
@@ -684,14 +659,51 @@ partial class Program
 
         if (queries.Count == 0)
             throw new InvalidOperationException(
-                $"Performance Analyzer export contains no DAX query text ({eventCount} events, " +
-                $"{queryNamedEvents} Query/Execute DAX Query events, but none had metrics.QueryText). " +
+                $"Performance Analyzer export contains no DAX query text ({all.Count} events, " +
+                $"{daxEvents} 'Execute DAX Query' events, but none had metrics.QueryText). " +
                 "Re-record the trace from Power BI Desktop (View > Performance Analyzer > Start " +
                 "recording > Refresh visuals > Export), or in the Fabric/Service portal click " +
                 "'Refresh visuals' after starting the recording. Some browser/portal modes capture " +
                 "only timings and omit the DAX text.");
 
         return queries.ToArray();
+    }
+
+    static string? PerformanceAnalyzerQueryText(JsonElement ev, string? name)
+    {
+        if (name == "Execute Direct Query" || FirstString(ev, "component") == "AS")
+            return null;
+        if (name == "Execute DAX Query")
+            return ev.TryGetProperty("metrics", out var m) && m.ValueKind == JsonValueKind.Object
+                ? FirstString(m, "QueryText", "queryText")
+                : null;
+        return FirstString(ev, "query", "QueryText", "queryText");
+    }
+
+    // Nearest "Visual Container Lifecycle" ancestor of `ev`, following parentId.
+    static JsonElement? FindVisual(JsonElement ev, Dictionary<string, JsonElement> byId)
+    {
+        var seen = new HashSet<string>();
+        var parentId = FirstString(ev, "parentId");
+        while (parentId != null && seen.Add(parentId) && byId.TryGetValue(parentId, out var parent))
+        {
+            if (FirstString(parent, "name") == "Visual Container Lifecycle") return parent;
+            parentId = FirstString(parent, "parentId");
+        }
+        return null;
+    }
+
+    // (visualId, or the event id when absent; "title [type]" for warnings).
+    static (string Key, string Label) VisualKeyLabel(JsonElement visual)
+    {
+        string? id = null, title = null, type = null;
+        if (visual.TryGetProperty("metrics", out var m) && m.ValueKind == JsonValueKind.Object)
+        {
+            id = FirstString(m, "visualId", "VisualId");
+            title = FirstString(m, "visualTitle", "VisualTitle");
+            type = FirstString(m, "visualType", "VisualType");
+        }
+        return (id ?? FirstString(visual, "id") ?? "", $"{title ?? "(untitled)"} [{type ?? "?"}]");
     }
 
     // First string-valued property among `keys` (in order) on `obj`, else null.

@@ -105,12 +105,12 @@ ENABLE_TRACING = True    # capture engine events to TraceEvents table
 SKIP_RESULTS   = False   # True → drain rows without parsing
 ```
 
-- `ENABLE_TRACING = True` subscribes to a server-scoped XMLA trace and
-  captures `QueryEnd`, `ExecutionMetrics`, and DirectQuery events into the
-  `TraceEvents` table (and the per-run `*.trace.csv`). Requires Build/Read
-  on the dataset. Set `False` to skip tracing entirely if you suspect
-  trace overhead is affecting numbers, or if you don't have the necessary
-  permissions.
+- `ENABLE_TRACING = True` subscribes to a database-scoped XMLA trace and
+  captures `ExecutionMetrics`, command, error and DirectQuery events into
+  the `TraceEvents` table (and the per-run `*.trace.csv`); see
+  [`tracing.md`](tracing.md). Set `False` to skip tracing entirely if you
+  suspect trace overhead is affecting numbers, or if you don't have
+  permission to trace the model.
 - `SKIP_RESULTS = True` drains result rows from ADOMD without parsing them.
   Useful when you want to stress-test the engine and result-set
   marshalling would otherwise dominate. Off by default — the default

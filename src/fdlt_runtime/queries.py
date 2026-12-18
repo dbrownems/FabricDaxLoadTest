@@ -28,8 +28,9 @@ not-yet-uploaded file is loud.
 
 Supported queries shapes:
 
-  * ``.json`` — Power BI Performance Analyzer export, object array, or
-    plain string array. See :func:`normalize_queries_with_visuals`.
+  * ``.json`` — Power BI Performance Analyzer export (only the DAX of
+    "Execute DAX Query" events is used), object array, or plain string
+    array. See :func:`normalize_queries_with_visuals`.
   * ``.jsonl`` — Profiler / SSAS trace export with one event per line:
     ``{"eventClass":"QueryEnd","cols":{"TextData":"<dax>"}}``. Only
     ``QueryEnd`` events contribute; other event classes are ignored.
@@ -117,7 +118,127 @@ def normalize_queries(raw_json: str) -> list[str]:
     return queries
 
 
-def normalize_queries_with_visuals(  # noqa: C901
+# Performance Analyzer export events (format documented in Microsoft's
+# powerbi-desktop-samples repo, "Performance Analyzer" folder).
+_PA_VISUAL = "Visual Container Lifecycle"   # one visual update
+_PA_QUERY = "Query"                         # the visual's query (child of the visual)
+_PA_DAX = "Execute DAX Query"               # metrics.QueryText is the DAX
+_PA_DIRECT_QUERY = "Execute Direct Query"   # metrics.QueryText is DirectQuery source SQL
+
+
+def _pa_query_text(ev: dict) -> str | None:
+    """The DAX an export event carries, or None.
+
+    Only "Execute DAX Query" events carry DAX (in ``metrics.QueryText``).
+    "Execute Direct Query" and the other AS events of a DirectQuery model
+    carry the SQL sent to the source, which the model generates again
+    when the DAX runs, so it must not be replayed. A top-level ``query``
+    is accepted for hand-written event lists.
+    """
+    name = ev.get("name")
+    if name == _PA_DIRECT_QUERY or ev.get("component") == "AS":
+        return None
+    if name == _PA_DAX:
+        m = ev.get("metrics")
+        q = (m.get("QueryText") or m.get("queryText")) if isinstance(m, dict) else None
+    else:
+        q = ev.get("query") or ev.get("QueryText") or ev.get("queryText")
+    return q if isinstance(q, str) and q.strip() else None
+
+
+def _pa_visual_of(ev: dict, by_id: dict[str, dict]) -> dict | None:
+    """Nearest "Visual Container Lifecycle" ancestor of ``ev``, via parentId.
+
+    A DAX query's chain is Execute DAX Query > Execute Semantic Query >
+    Query > Visual Container Lifecycle. Events from several visuals can
+    interleave in the file, so file order can't be used to pair them.
+    """
+    seen: set[str] = set()
+    parent_id = ev.get("parentId")
+    while isinstance(parent_id, str) and parent_id not in seen and parent_id in by_id:
+        seen.add(parent_id)
+        parent = by_id[parent_id]
+        if parent.get("name") == _PA_VISUAL:
+            return parent
+        parent_id = parent.get("parentId")
+    return None
+
+
+def _pa_visual_info(visual: dict | None) -> dict[str, str] | None:
+    m = (visual or {}).get("metrics")
+    if not isinstance(m, dict):
+        return None
+    vid = m.get("visualId") or m.get("VisualId")
+    if not isinstance(vid, str) or not vid:
+        return None
+    return {
+        "visualId": vid,
+        "visualTitle": str(m.get("visualTitle") or m.get("VisualTitle") or ""),
+        "visualType": str(m.get("visualType") or m.get("VisualType") or ""),
+    }
+
+
+def _pa_visual_key_label(visual: dict) -> tuple[str, str]:
+    info = _pa_visual_info(visual)
+    m = visual.get("metrics") if isinstance(visual.get("metrics"), dict) else {}
+    label = (f"{m.get('visualTitle') or m.get('VisualTitle') or '(untitled)'} "
+             f"[{m.get('visualType') or m.get('VisualType') or '?'}]")
+    return (info["visualId"] if info else visual["id"]), label
+
+
+def _parse_performance_analyzer(
+    events: list,
+) -> tuple[list[str], list[dict[str, str] | None], list[str]]:
+    """Return ``(queries, visuals, cached)`` for an export's ``events``.
+
+    ``cached`` labels the visuals whose query ran but that have no DAX in
+    the export — Power BI served them from its visual cache.
+    """
+    evs = [e for e in events if isinstance(e, dict)]
+    by_id = {e["id"]: e for e in evs if isinstance(e.get("id"), str)}
+    queries: list[str] = []
+    visuals: list[dict[str, str] | None] = []
+    queried: dict[str, str] = {}   # visual key -> label, in file order
+    with_dax: set[str] = set()
+    for ev in evs:
+        visual = _pa_visual_of(ev, by_id)
+        vkey, vlabel = _pa_visual_key_label(visual) if visual is not None else (None, "")
+        if vkey is not None and ev.get("name") == _PA_QUERY:
+            queried.setdefault(vkey, vlabel)
+        q = _pa_query_text(ev)
+        if q is None:
+            continue
+        queries.append(q)
+        visuals.append(_pa_visual_info(visual))
+        if vkey is not None:
+            with_dax.add(vkey)
+    cached = [label for k, label in queried.items() if k not in with_dax]
+    return queries, visuals, cached
+
+
+def _warn_cached_visuals(cached: list[str]) -> None:
+    import sys
+
+    shown = ", ".join(cached[:5])
+    extra = "" if len(cached) <= 5 else f" (+{len(cached) - 5} more)"
+    print(
+        f"\u26a0  {len(cached)} visual(s) ran a query but the export has no DAX "
+        f"for them — they were likely served from cache: {shown}{extra}.\n"
+        "   To capture DAX for every visual, in Power BI Desktop:\n"
+        "     1. Home > Transform data > Data source settings > "
+        "Clear permissions, OR restart Desktop to drop the visual cache.\n"
+        "     2. View > Performance Analyzer > Start recording.\n"
+        "     3. Performance Analyzer pane > 'Refresh visuals' "
+        "(NOT page-level refresh — page refresh re-uses cached results).\n"
+        "     4. Stop recording > Export.\n"
+        "   In the Fabric/Power BI service, hard-reload the report tab "
+        "(Ctrl+F5) before clicking Refresh visuals so the browser-side "
+        "visual cache is dropped too.",
+        file=sys.stderr,
+    )
+
+
+def normalize_queries_with_visuals(
     raw_json: str,
 ) -> tuple[list[str], list[dict[str, str] | None]]:
     """Parse a queries JSON blob into ``(queries, visuals)``.
@@ -129,100 +250,34 @@ def normalize_queries_with_visuals(  # noqa: C901
 
     Accepted shapes:
 
-      * Power BI Desktop *Performance Analyzer* export
+      * Power BI *Performance Analyzer* export
         (``{"version": ..., "events": [...]}``). DAX text is pulled from
-        ``event.metrics.QueryText`` for events whose ``name`` is
-        ``"Execute DAX Query"`` (the actual DSE-issued DAX). Each
-        ``"Execute DAX Query"`` is attributed to the most recent
-        ``"Visual Container Lifecycle"`` event observed before it (the
-        canonical ordering Power BI Desktop emits). Lifecycle events
-        with no following ``"Execute DAX Query"`` indicate the visual
-        served from cache; we emit a stderr warning explaining how to
-        re-capture without caching. Older / alternative event shapes
-        (``event.query`` or ``event.Query.Query``) are also accepted
-        but carry no visual metadata.
+        ``metrics.QueryText`` of ``"Execute DAX Query"`` events, and each
+        query is bound to its ``"Visual Container Lifecycle"`` ancestor
+        through the events' ``parentId`` links. ``"Execute Direct Query"``
+        events (DirectQuery models recorded in Desktop) hold source SQL,
+        not DAX, and are skipped. Visuals whose query ran but has no DAX
+        in the export were served from cache; a stderr warning explains
+        how to re-capture without caching. Hand-written event lists with
+        a top-level ``query`` field are also accepted, without visuals.
       * Object array: ``[{"query": "..."}, ...]`` or
         ``[{"Query": "..."}, ...]``
       * String array: ``["EVALUATE ...", ...]``
 
     Tolerates a leading UTF-8 BOM (Power BI Desktop writes one).
     """
-    import sys
-
     obj = json.loads(raw_json.lstrip("\ufeff"))
     if isinstance(obj, dict) and isinstance(obj.get("events"), list):
         events = obj["events"]
-        queries: list[str] = []
-        visuals: list[dict[str, str] | None] = []
-        query_named_events = 0
-        pending_visual: dict[str, str] | None = None
-        cached_visuals: list[dict[str, str]] = []
-        for ev in events:
-            if not isinstance(ev, dict):
-                continue
-            name = ev.get("name")
-            if name == "Visual Container Lifecycle":
-                # If a previous lifecycle was never paired with an
-                # Execute DAX Query, the visual served from cache.
-                if pending_visual is not None:
-                    cached_visuals.append(pending_visual)
-                m = ev.get("metrics") or {}
-                if isinstance(m, dict):
-                    vid = m.get("visualId") or m.get("VisualId")
-                    if isinstance(vid, str) and vid:
-                        pending_visual = {
-                            "visualId": vid,
-                            "visualTitle": str(m.get("visualTitle")
-                                              or m.get("VisualTitle") or ""),
-                            "visualType":  str(m.get("visualType")
-                                              or m.get("VisualType")  or ""),
-                        }
-                    else:
-                        pending_visual = None
-                continue
-            if name in ("Execute DAX Query", "Query"):
-                query_named_events += 1
-            q = None
-            metrics = ev.get("metrics")
-            if isinstance(metrics, dict):
-                q = metrics.get("QueryText") or metrics.get("queryText")
-            if not q:
-                q = ev.get("query") or ev.get("QueryText") or ev.get("queryText")
-            if not q:
-                qd = ev.get("Query") or {}
-                if isinstance(qd, dict):
-                    q = qd.get("Query")
-            if isinstance(q, str) and q.strip():
-                queries.append(q)
-                visuals.append(pending_visual)
-                pending_visual = None
-        if pending_visual is not None:
-            cached_visuals.append(pending_visual)
-        if cached_visuals:
-            titles = ", ".join(
-                f"{v.get('visualTitle') or '(untitled)'} [{v.get('visualType') or '?'}]"
-                for v in cached_visuals[:5])
-            extra = "" if len(cached_visuals) <= 5 else f" (+{len(cached_visuals)-5} more)"
-            print(
-                f"\u26a0  {len(cached_visuals)} Visual Container Lifecycle event(s) "
-                "had no following 'Execute DAX Query' — those visuals likely "
-                f"served from cache: {titles}{extra}.\n"
-                "   To capture DAX for every visual, in Power BI Desktop:\n"
-                "     1. Home > Transform data > Data source settings > "
-                "Clear permissions, OR restart Desktop to drop the visual cache.\n"
-                "     2. View > Performance Analyzer > Start recording.\n"
-                "     3. Performance Analyzer pane > 'Refresh visuals' "
-                "(NOT page-level refresh — page refresh re-uses cached results).\n"
-                "     4. Stop recording > Export.\n"
-                "   In the Fabric/Power BI service, hard-reload the report tab "
-                "(Ctrl+F5) before clicking Refresh visuals so the browser-side "
-                "visual cache is dropped too.",
-                file=sys.stderr,
-            )
+        queries, visuals, cached = _parse_performance_analyzer(events)
+        if cached:
+            _warn_cached_visuals(cached)
         if not queries:
+            dax_events = sum(1 for e in events
+                             if isinstance(e, dict) and e.get("name") == _PA_DAX)
             raise ValueError(
                 "Performance Analyzer export contains no DAX query text "
-                f"({len(events)} events, {query_named_events} Query/Execute DAX Query "
+                f"({len(events)} events, {dax_events} 'Execute DAX Query' "
                 "events, but none had metrics.QueryText). Re-record the trace from "
                 "Power BI Desktop (View > Performance Analyzer > Start recording > "
                 "Refresh visuals > Export), or in the Fabric/Service portal click "

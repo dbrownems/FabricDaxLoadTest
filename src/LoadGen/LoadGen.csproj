@@ -26,6 +26,10 @@
     <PackageReference Include="System.CommandLine" Version="2.0.0-beta4.22272.1" />
   </ItemGroup>
 
+  <ItemGroup>
+    <InternalsVisibleTo Include="FabricDaxLoadTest.Tests" />
+  </ItemGroup>
+
   <!-- Exclude the WAM broker artifacts from the publish output entirely.
        We never invoke the WAM broker — callers always pass a bearer
        token via token-file / PBI_TOKEN / token. The native msalruntime

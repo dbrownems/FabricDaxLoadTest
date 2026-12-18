@@ -211,11 +211,11 @@ Joins to `QueryExecutions.QueryHash` and `QueryVisuals.QueryHash` (both M:1).
 
 Global `(QueryHash, VisualId)` dim populated from the Power BI
 **Performance Analyzer** export. Each *Execute DAX Query* event in the
-export is preceded by a *Visual Container Lifecycle* event carrying the
-visualId, title, and type that issued the query — this table captures that
-link so dashboards can break duration / CPU down by visual without
-re-parsing the JSON. `MERGE` on `(QueryHash, VisualId)` keeps title / type
-fresh across runs.
+export is linked, through its `parentId` chain, to the *Visual Container
+Lifecycle* event of the visual that ran it, which carries the visual's ID,
+title, and type — this table captures that link so dashboards can break
+duration / CPU down by visual without re-parsing the JSON. `MERGE` on
+`(QueryHash, VisualId)` keeps title / type fresh across runs.
 
 | Column | Type | Description |
 |---|---|---|
@@ -280,9 +280,9 @@ multi-core scans, CPU can exceed wall-clock. They line up 1:1 with what
 
 | Column | Type | Description |
 |---|---|---|
-| `EngineCpuMs` | long | Total engine CPU for the query (FE + SE). From `ExecutionMetrics.totalCpuTimeMs`. |
-| `FECpuMs` | long | **Formula Engine** CPU. Always single-threaded per query. High FE% usually means DAX that can't be pushed to SE — see [SQLBI's storage-vs-formula-engine article](https://www.sqlbi.com/articles/understanding-storage-engine-and-formula-engine-in-dax/). Derived as `totalCpuTimeMs - vertipaqJobCpuTimeMs` in `ExecutionMetrics`. |
-| `SECpuMs` | long | **Storage Engine** CPU. Massively parallel for VertiPaq scans (one CPU per segment). High SE% with low wall-clock is the well-tuned case. From `ExecutionMetrics.vertipaqJobCpuTimeMs`. |
+| `EngineCpuMs` | long | Total engine CPU for the query. From `ExecutionMetrics.totalCpuTimeMs`. For DirectQuery queries it also includes the mashup engine's CPU (`mEngineCpuTimeMs` in `ExecutionMetricsJson`), so it can be much larger than `FECpuMs` + `SECpuMs`. |
+| `FECpuMs` | long | **Formula Engine** CPU. Always single-threaded per query. High FE% usually means DAX that can't be pushed to SE — see [SQLBI's storage-vs-formula-engine article](https://www.sqlbi.com/articles/understanding-storage-engine-and-formula-engine-in-dax/). From `ExecutionMetrics.queryProcessingCpuTimeMs`. |
+| `SECpuMs` | long | **Storage Engine** CPU. Massively parallel for VertiPaq scans (one CPU per segment). High SE% with low wall-clock is the well-tuned case. From `ExecutionMetrics.vertipaqJobCpuTimeMs`; NULL for DirectQuery queries, which run no VertiPaq scans. |
 
 ### Queueing & throttling
 
@@ -309,7 +309,7 @@ VertiPaq columns are reserved and always NULL — the high-volume
 |---|---|---|
 | `VertiPaqQueryCount` | int | Reserved; always NULL. |
 | `VertiPaqDurationMs` | long | Reserved; always NULL. |
-| `DirectQueryCount` | int | Number of DirectQuery push-downs (rowsets the engine asked the source for). |
+| `DirectQueryCount` | int | Number of source queries (`DirectQueryEnd` events) the engine ran for the query. Includes the engine's metadata queries — on a new source connection, the first query also runs checks such as `SERVERPROPERTY('EngineEdition')` (see [`tracing.md`](tracing.md#directquery-models)). |
 | `DirectQueryDurationMs` | long | Sum of DQ wall-clock durations. Dominates `EngineDurationMs` for DQ-heavy queries. |
 | `DirectQueryCpuMs` | long | CPU AS itself spent processing DQ results (not the SQL source's CPU). |
 
@@ -317,7 +317,7 @@ VertiPaq columns are reserved and always NULL — the high-volume
 
 | Column | Type | Description |
 |---|---|---|
-| `ExecutionMetricsJson` | string | Full `ExecutionMetrics.TextData` JSON. Use this to recover AS-emitted fields we haven't promoted to columns yet (capacity-router throttle details, future schema additions). |
+| `ExecutionMetricsJson` | string | Full `ExecutionMetrics.TextData` JSON. Use this to recover AS-emitted fields we haven't promoted to columns yet (capacity-router throttle details, future schema additions). For DirectQuery queries it also has `directQueryTotalTimeMs`, `directQueryConnectionTimeMs`, `externalQueryExecutionTimeMs`, `directQueryRequestCount`, `directQueryTotalRows` and `mEngineCpuTimeMs`. |
 
 ### Result / outcome
 
@@ -354,4 +354,4 @@ trace events (e.g. inspecting `TextData` on `ExecutionMetrics` or
 | `RequestId` | string | AS-server request GUID. Joins to `QueryExecutions.RequestId`. |
 | `ActivityId` | string | The `ActivityID` LoadGen sent with the query. Last 4 bytes decoded big-endian = `QuerySeq`. |
 | `DatabaseName` | string | Semantic-model name on the server. |
-| `TextData` | string | Event payload — JSON for `ExecutionMetrics`, the source query for `DirectQueryEnd`, etc. **Truncated to 500 characters** in this version (a known limitation; see [`tracing.md`](tracing.md#known-limitations)). |
+| `TextData` | string | Event payload — JSON for `ExecutionMetrics`, the source query for `DirectQueryBegin` / `DirectQueryEnd`, etc. Written in full; newlines are replaced by spaces. Earlier versions cut it to 500 characters, which left DirectQuery `ExecutionMetrics` JSON unparseable. |

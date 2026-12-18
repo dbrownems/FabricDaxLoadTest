@@ -3,4 +3,7 @@
     <Project Path="src/LoadGen/LoadGen.csproj" />
     <Project Path="src/QueryRunner/QueryRunner.csproj" />
   </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/FabricDaxLoadTest.Tests/FabricDaxLoadTest.Tests.csproj" />
+  </Folder>
 </Solution>

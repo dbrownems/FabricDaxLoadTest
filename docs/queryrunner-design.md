@@ -83,7 +83,8 @@ Search for the symbol names; they're listed in file order.
 | `ValidateConfig` | Argument-shape checks (queries non-empty, slot arrays consistent, endpoint/dataset present, durations positive). |
 | **`RunLoadTestCore`** | The actual run. ~580 lines. Phase walkthrough below. |
 | `LogWriterLoop` | Background drain of the executions queue into a buffered `StreamWriter` over a `FileStream` opened with `FileShare.Read` so external tailers work mid-run. |
-| `SanitizeCsvField` | CSV-escapes / truncates one field. |
+| `FormatTraceCsvRow` | One trace CSV row. `TextData` is written in full (DirectQuery `ExecutionMetrics` JSON and source SQL run past the 500-character field cap). Unit-tested in `tests/FabricDaxLoadTest.Tests`. |
+| `SanitizeCsvField` | CSV-escapes one field and caps its length (500 characters by default). |
 | `SimulateUserWithConnections` | Per-user driver loop: iteration → `RunIteration` → think-time pause. Holds the user's connection array for the lifetime of the run. |
 | `RunIteration` | Per-iteration query fan-out. `SemaphoreSlim` gate sized to `concurrentQueriesPerUser`, slot-index queue tracks which connection a task uses, transparent reconnect on "connection lost" with a single retry. |
 | `SubmitTelemetry` | `QueryResult` → `TelemetryRecord` → enqueue into the CSV writer queue. |
@@ -218,15 +219,16 @@ sibling files. A future refactor could carve the engine itself:
 - `Helpers.cs` ← `BuildConnectionString`, `MakeActivityId`,
   `SlotCount`/`NormalizeSlotArray`/`ThrowIfMismatched`/`UserLabel`,
   `ValidateConfig`, `SanitizeCsvField` — pure-ish, easy to unit test.
-- `Output.cs` ← `LogWriterLoop`, `BuildStats`, `TelemetryRecord`.
+- `Output.cs` ← `LogWriterLoop`, `FormatTraceCsvRow`, `BuildStats`, `TelemetryRecord`.
 - `QueryRunner.cs` keeps `StartLoadTest` + `RunLoadTestCore` +
   `SimulateUserWithConnections` + `RunIteration` + `ExecuteQuery` +
   `SubmitTelemetry` (the engine).
 
-That split would also enable `[InternalsVisibleTo("QueryRunner.Tests")]`
-for unit tests on the pure helpers (`BuildConnectionString`,
-`MakeActivityId`, slot-array helpers, `SanitizeCsvField`,
-`BuildStats`).
+QueryRunner and LoadGen already grant `InternalsVisibleTo` to the test
+project (`tests/FabricDaxLoadTest.Tests`), so the pure helpers
+(`BuildConnectionString`, `MakeActivityId`, slot-array helpers,
+`SanitizeCsvField`, `BuildStats`) can be unit-tested once they're
+`internal`.
 
 Not blocking any current work; this doc exists so that work isn't
 blocked on someone re-discovering the structure either.

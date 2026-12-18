@@ -30,17 +30,20 @@ Python layer normalizes, so a file that works in one works in the other):
   `{"version": ..., "events": [...]}`. DAX text is pulled from
   `metrics.QueryText` on `"Execute DAX Query"` events. This is the file you
   get from *View → Performance Analyzer → Start recording → Refresh visuals
-  → Export*. A leading UTF-8 BOM (which Desktop writes) is tolerated.
+  → Export*. A leading UTF-8 BOM (which Desktop writes) is tolerated. For
+  DirectQuery models recorded in Desktop, the export also has
+  `"Execute Direct Query"` events whose `QueryText` is the SQL sent to the
+  source; they're skipped, because the model generates that SQL again
+  when the DAX runs.
 - **Object array** — `[{"query": "EVALUATE ..."}, ...]` (the `Query` key,
   capitalized, also works).
 - **String array** — `["EVALUATE ...", "EVALUATE ...", ...]`.
 
-If a Performance Analyzer export contains *Visual Container Lifecycle*
-events with no following *Execute DAX Query* (the visual served from cache),
-those visuals are skipped and a warning is printed to stderr listing them —
-re-record with the visual cache dropped to capture their DAX. If **no** DAX
-is found at all, the run aborts with exit code 1 and a message explaining
-how to re-capture.
+If a visual in a Performance Analyzer export ran a query but the export has
+no DAX for it (the visual was served from cache), a warning listing those
+visuals is printed to stderr — re-record with the visual cache dropped to
+capture their DAX. If **no** DAX is found at all, the run aborts with exit
+code 1 and a message explaining how to re-capture.
 
 ## Authentication
 
